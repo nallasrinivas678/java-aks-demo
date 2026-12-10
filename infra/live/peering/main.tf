@@ -1,10 +1,9 @@
 # ---------------------------------------------------------------------------
 # Inter-region VPC peering between us-east-1 and us-west-2.
 #
-# Why: Aurora endpoints (including the global writer endpoint) resolve to
-# PRIVATE IPs inside the writer region's VPC. The standby region's pods must
-# reach the writer: for their readiness check today, and after a switchover the
-# other way round. Peering gives private, encrypted, AWS-backbone connectivity.
+# Why: the RDS instance lives in us-east-1 and its endpoint resolves to a
+# PRIVATE IP inside that VPC. The us-west-2 pods must reach it, so peering gives
+# them private connectivity over the AWS backbone (traffic never touches the internet).
 # (Transit Gateway is the alternative once there are many VPCs.)
 # ---------------------------------------------------------------------------
 terraform {

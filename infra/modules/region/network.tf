@@ -1,7 +1,7 @@
 # VPC across 3 AZs:
 #   public   subnets: the internet-facing ALB and NAT gateway
 #   private  subnets: EKS nodes and pods (outbound internet via NAT)
-#   database subnets: Aurora (no internet route at all)
+#   database subnets: RDS (no internet route at all)
 module "vpc" {
   source  = "terraform-aws-modules/vpc/aws"
   version = "~> 6.0"

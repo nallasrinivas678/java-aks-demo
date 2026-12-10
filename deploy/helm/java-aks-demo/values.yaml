@@ -14,7 +14,7 @@ region: ""
 replicaCount: 2
 
 db:
-  # Aurora global writer endpoint, looked up by the deploy workflow.
+  # RDS endpoint (us-east-1 only), read from SSM by the deploy workflow.
   host: ""
   port: 5432
   name: items

@@ -1,4 +1,4 @@
-# Primary (writer) region. Apply order: bootstrap -> global -> us-east-1 -> us-west-2 -> peering -> (deploy app) -> dns
+# Primary (hosts the RDS database) region. Apply order: bootstrap -> global -> us-east-1 -> us-west-2 -> peering -> (deploy app) -> dns
 terraform {
   required_version = ">= 1.11"
 
@@ -71,12 +71,11 @@ module "region" {
 
   cluster_admin_principal_arns = var.cluster_admin_principal_arns
 
-  global_cluster_id     = local.global.global_cluster_id
-  aurora_engine_version = local.global.aurora_engine_version
-  db_name               = local.global.db_name
-  db_username           = local.global.db_username
-  db_secret_name        = local.global.db_secret_name
-  db_password_version   = local.global.db_password_version
+  postgres_engine_version = local.global.postgres_engine_version
+  db_name                 = local.global.db_name
+  db_username             = local.global.db_username
+  db_secret_name          = local.global.db_secret_name
+  db_password_version     = local.global.db_password_version
 
   hosted_zone_id = local.global.hosted_zone_id
   app_hostname   = local.global.app_hostname
@@ -98,8 +97,8 @@ output "cluster_name" {
   value = module.region.cluster_name
 }
 
-output "db_cluster_arn" {
-  value = module.region.db_cluster_arn
+output "db_instance_id" {
+  value = module.region.db_instance_id
 }
 
 output "kubeconfig_command" {

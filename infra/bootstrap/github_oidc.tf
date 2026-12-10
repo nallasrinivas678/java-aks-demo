@@ -28,7 +28,7 @@ locals {
     "gh-terraform-apply" = ["${local.repo}:environment:production-infra"]
     # Build/push images from main, deploy from the `production` Environment.
     "gh-deploy" = ["${local.repo}:ref:refs/heads/main", "${local.repo}:environment:production"]
-    # DR drills (switchover/failover), only from the `dr-drill` Environment.
+    # DR drills (simulated regional outage), only from the `dr-drill` Environment.
     "gh-dr" = ["${local.repo}:environment:dr-drill"]
   }
 }
@@ -130,11 +130,6 @@ data "aws_iam_policy_document" "deploy" {
     actions   = ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath"]
     resources = ["arn:aws:ssm:*:${local.account_id}:parameter/${var.project}/*"]
   }
-  statement {
-    sid       = "FindDbWriterEndpoint"
-    actions   = ["rds:DescribeGlobalClusters"]
-    resources = ["*"]
-  }
 }
 
 resource "aws_iam_role_policy" "deploy" {
@@ -142,17 +137,12 @@ resource "aws_iam_role_policy" "deploy" {
   policy = data.aws_iam_policy_document.deploy.json
 }
 
-# --- DR drill: move the Aurora writer, scale the app, read health checks -----
+# --- DR drill: scale the app up/down, read DB status and health checks -------
 
 data "aws_iam_policy_document" "dr" {
   statement {
-    sid = "AuroraGlobal"
-    actions = [
-      "rds:DescribeGlobalClusters",
-      "rds:DescribeDBClusters",
-      "rds:SwitchoverGlobalCluster",
-      "rds:FailoverGlobalCluster",
-    ]
+    sid       = "ReadDbStatus"
+    actions   = ["rds:DescribeDBInstances"]
     resources = ["*"]
   }
   statement {

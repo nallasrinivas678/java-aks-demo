@@ -52,14 +52,15 @@ jobs:
             echo "app_hostname=$(get app_hostname)"
           } >> "$GITHUB_OUTPUT"
 
-      # Looked up live (not from Terraform) so it's always the current writer.
-      - name: Look up Aurora global writer endpoint
+      # Only us-east-1 has a database, so BOTH regions read its address from
+      # the us-east-1 parameter (the standby reaches it over VPC peering).
+      - name: Look up the database endpoint
         id: db
         run: |
-          endpoint=$(aws rds describe-global-clusters --global-cluster-identifier java-aks-demo \
-            --query 'GlobalClusters[0].Endpoint' --output text)
-          echo "Writer endpoint: $endpoint"
-          echo "host=$endpoint" >> "$GITHUB_OUTPUT"
+          host=$(aws ssm get-parameter --region us-east-1 --name /java-aks-demo/us-east-1/db_host \
+            --query Parameter.Value --output text)
+          echo "Database host: $host"
+          echo "host=$host" >> "$GITHUB_OUTPUT"
 
       - name: Point kubectl at the cluster
         run: aws eks update-kubeconfig --region "$REGION" --name "${{ steps.infra.outputs.cluster_name }}"

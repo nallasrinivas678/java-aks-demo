@@ -3,8 +3,9 @@
 Read the [plan](PLAN-eks-multi-region.md) first if you
 want the "why". This page is the "how", in the order you do it.
 
-> **Cost warning.** Two EKS clusters + two Aurora `db.r6g.large` instances +
-> NAT gateways + ALBs cost roughly **$1–1.50 per hour** while they exist.
+> **Cost warning.** Two EKS clusters ($0.10/h each) + 4 small nodes + 2 NAT
+> gateways + 2 ALBs + one `db.t4g.micro` RDS instance cost roughly **$0.60–0.80
+> per hour** while they exist (check current prices).
 > Create an AWS Budget alert (e.g. $25/month) before step 1, and do
 > [Teardown](#teardown) at the end of every practice session.
 
@@ -75,7 +76,7 @@ through DNS, and it waits until this works.
 ```bash
 cd ../us-east-1
 terraform init -backend-config="bucket=$TF_VAR_state_bucket"
-terraform plan              # read it: VPC, EKS, node group, Aurora writer, ACM cert, SSM params
+terraform plan              # read it: VPC, EKS, node group, RDS instance, ACM cert, SSM params
 terraform apply
 $(terraform output -raw kubeconfig_command)
 kubectl get nodes
@@ -93,13 +94,8 @@ terraform init -backend-config="bucket=$TF_VAR_state_bucket"
 terraform apply
 ```
 
-The secondary Aurora cluster joins the global database and starts
-replicating. Check it:
-
-```bash
-aws rds describe-global-clusters --global-cluster-identifier java-aks-demo \
-  --query 'GlobalClusters[0].GlobalClusterMembers[].{arn:DBClusterArn,writer:IsWriter}'
-```
+This region has no database: its VPC, EKS cluster and certificate only. Its
+pods will reach the RDS instance in us-east-1 over VPC peering (next step).
 
 ## 6. VPC peering
 
@@ -196,13 +192,12 @@ for r in us-east-1 us-west-2; do
   helm -n kube-system uninstall aws-load-balancer-controller
 done
 
-# 3. Peering, then the SECONDARY region first (a global database's writer
-#    can't be removed while a secondary is attached), then the primary
+# 3. Peering, then the regions (secondary first: nothing depends on it)
 terraform -chdir=infra/live/peering destroy
 terraform -chdir=infra/live/us-west-2 destroy
 terraform -chdir=infra/live/us-east-1 destroy
 
-# 4. Global (ECR repo, global cluster, secret, zone if Terraform created it)
+# 4. Global (ECR repo, DB secret, zone if Terraform created it)
 terraform -chdir=infra/live/global destroy
 ```
 
@@ -210,10 +205,6 @@ That leaves only the bootstrap resources (S3 buckets + IAM roles, which cost
 close to nothing), so next time you start at step 3. To remove those too,
 empty both versioned buckets (console → Empty, or `aws s3api delete-objects`
 over every version) and run `terraform -chdir=infra/bootstrap destroy`.
-
-> If you did a DR switchover and us-west-2 is now the writer, switch back
-> first (or destroy us-east-1 before us-west-2): the secondary, not the
-> writer, must go first.
 
 Also left behind on purpose: CloudWatch log groups (small cost), and KMS
 keys in their 7-day pending-deletion window.

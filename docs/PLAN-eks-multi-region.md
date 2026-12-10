@@ -4,7 +4,7 @@
 > Azure (ACR + AKS) to AWS (ECR + EKS), adds a PostgreSQL database, and makes the whole
 > stack survive the loss of an AWS region.
 >
-> Status: **implemented** (phases 1–7), validated offline: tests pass against real
+> Status: **implemented** (phases 1–7, with the database simplified to plain RDS, see §6), validated offline: tests pass against real
 > Postgres, every Terraform stack passes `terraform validate` + tflint, the Helm chart
 > lints/renders, workflows pass actionlint. Not yet applied to a real AWS account:
 > follow [SETUP.md](SETUP.md). Decisions are recorded in §6.
@@ -384,7 +384,7 @@ if left on. So:
 
 ## 6. Decisions (made 2026-12-10)
 
-1. **DB**: Aurora PostgreSQL Global Database.
+1. **DB**: ~~Aurora PostgreSQL Global Database~~ → changed to a single **Amazon RDS for PostgreSQL** instance in us-east-1, with no database failover (cheaper and simpler). Consequence: only the app tier is multi-region; a full us-east-1 loss is an outage. See [DR-RUNBOOK.md](DR-RUNBOOK.md). Sections 1.1/1.2 above describe the original Aurora design and remain useful as the interview answer for "how would you add database DR".
 2. **Regions**: us-east-1 (primary), us-west-2 (secondary).
 3. **Domain**: own domain, Route 53 failover routing.
 4. **Deploy model**: GitHub Actions + Helm (Argo CD is a stretch goal).

@@ -14,12 +14,14 @@ output "cluster_name" {
   value = module.eks.cluster_name
 }
 
-output "db_cluster_arn" {
-  value = aws_rds_cluster.this.arn
+output "db_instance_id" {
+  description = "null in the standby region (it has no database)."
+  value       = one(aws_db_instance.this[*].identifier)
 }
 
-output "db_cluster_reader_endpoint" {
-  value = aws_rds_cluster.this.reader_endpoint
+output "db_host" {
+  description = "null in the standby region."
+  value       = one(aws_db_instance.this[*].address)
 }
 
 output "certificate_arn" {

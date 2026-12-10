@@ -2,15 +2,18 @@
 
 A practice/POC project: a small Spring Boot REST API backed by PostgreSQL,
 built and deployed with GitHub Actions to **Amazon EKS in two AWS regions**,
-with all infrastructure in **Terraform** and an **Aurora PostgreSQL Global
-Database** for disaster recovery (warm standby).
+with all infrastructure in **Terraform**. The app tier runs as a warm standby
+in a second region; the database is a single **Amazon RDS for PostgreSQL**
+instance (no cross-region database failover, by design).
 
 > The repository name is historical: the first version ran on Azure (AKS).
 > It now targets AWS (EKS).
 
 - **Why it's built this way**: [docs/PLAN-eks-multi-region.md](docs/PLAN-eks-multi-region.md)
 - **How to stand it up and tear it down**: [docs/SETUP.md](docs/SETUP.md)
-- **How to fail over**: [docs/DR-RUNBOOK.md](docs/DR-RUNBOOK.md)
+- **What fails over (and what doesn't)**: [docs/DR-RUNBOOK.md](docs/DR-RUNBOOK.md)
+- **How the Terraform, state, variables and secrets work**: [docs/TERRAFORM-GUIDE.md](docs/TERRAFORM-GUIDE.md)
+- **Commands to inspect every resource**: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
 
 ## Architecture
 
@@ -21,16 +24,18 @@ Database** for disaster recovery (warm standby).
           │ us-east-1                   │   │ us-west-2                  │
           │  ALB  (from the Ingress)    │   │  ALB                       │
           │  EKS: app pods (2+)         │   │  EKS: app pods (1+)        │
-          │  Aurora PG  WRITER ─────────┼───┼─► Aurora PG  read replica  │
+          │  RDS PostgreSQL  ◄──────────┼───┼── app pods (via peering)   │
           │  Secrets Manager secret ────┼───┼─► replica secret           │
           │  ECR repository ────────────┼───┼─► replicated images        │
           └──────────────┬──────────────┘   └──────────────┬─────────────┘
                          └────────── VPC peering ──────────┘
 ```
 
-Both regions' pods connect to the Aurora **global writer endpoint**, which
-always points at the current writer region; peering makes it reachable from
-the standby region.
+Only us-east-1 has a database. The us-west-2 pods connect to it over VPC
+peering, so the standby serves real data while us-east-1 is healthy. If the whole of
+us-east-1 is lost, the standby can't serve (no database): see
+[the DR runbook](docs/DR-RUNBOOK.md) for exactly what is and isn't covered.
+Region-level database failover is intentionally out of scope.
 
 ## The app
 
@@ -58,7 +63,7 @@ mvn verify                                      # tests against real Postgres (T
 | `cd.yml` | push to `main` | CI again → build, scan, push to ECR (tag = commit SHA) → deploy us-east-1 → smoke test → deploy us-west-2 |
 | `deploy-region.yml` | called by CD | Reads infra outputs from SSM, installs cluster add-ons, `helm upgrade --install --atomic`, smoke test over real TLS |
 | `terraform.yml` | `infra/**` changes, nightly | fmt · validate · tflint · Trivy IaC scan → plan per stack as PR comment → apply on main (approval) · nightly drift detection |
-| `dr-drill.yml` | manual | Aurora switchover/failover, simulate a regional outage, measure time to recover |
+| `dr-drill.yml` | manual | simulate a regional outage of the app tier, measure time to move traffic |
 
 AWS access from GitHub uses **OIDC** (no stored AWS keys). Each workflow
 assumes its own least-privilege IAM role, and the role trust policies only
@@ -73,8 +78,8 @@ docker-compose.yml         local Postgres
 deploy/helm/java-aks-demo  Helm chart: Deployment, Service, Ingress(ALB), HPA, PDB, ExternalSecret
 deploy/platform/install.sh cluster add-ons: AWS LB Controller, External Secrets, metrics-server
 infra/bootstrap            state bucket (+ replica), GitHub OIDC provider, CI roles (local state)
-infra/modules/region       one region: VPC, EKS, Aurora member cluster, pod identities, ACM cert, SSM outputs
-infra/live/global          ECR + replication, Aurora global cluster, DB secret (+ replica), Route 53 zone
+infra/modules/region       one region: VPC, EKS, pod identities, ACM cert, SSM outputs (+ the RDS instance when is_primary)
+infra/live/global          ECR + replication, DB credentials secret (+ replica), Route 53 zone
 infra/live/us-east-1       primary region   (module "region", is_primary = true)
 infra/live/us-west-2       secondary region (module "region", is_primary = false)
 infra/live/peering         inter-region VPC peering

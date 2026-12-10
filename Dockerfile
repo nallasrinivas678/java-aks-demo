@@ -15,7 +15,7 @@ USER spring:spring
 COPY --from=build /build/target/*.jar app.jar
 EXPOSE 8080
 # MaxRAMPercentage: size the heap from the container's memory limit, not the node's.
-# sun.net.inetaddr.ttl=5: don't cache DNS forever. Aurora switchover/failover works by
-# repointing DNS names, so the JVM must re-resolve them to follow the new writer.
+# sun.net.inetaddr.ttl=5: don't cache DNS forever. RDS Multi-AZ failover works by
+# repointing the endpoint's DNS name, so the JVM must re-resolve it to follow the new primary.
 ENV JAVA_OPTS="-XX:MaxRAMPercentage=75 -Dsun.net.inetaddr.ttl=5"
 ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar app.jar"]

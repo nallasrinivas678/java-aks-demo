@@ -33,14 +33,14 @@ variable "create_hosted_zone" {
   default     = false
 }
 
-variable "aurora_engine_version" {
+variable "postgres_engine_version" {
   description = <<-EOT
-    Aurora PostgreSQL version. Must support global databases. List valid ones with:
-    aws rds describe-db-engine-versions --engine aurora-postgresql \
-      --query "DBEngineVersions[?SupportsGlobalDatabases].EngineVersion"
+    RDS PostgreSQL version. A major version ("16") lets AWS pick the latest minor.
+    List valid ones with:
+    aws rds describe-db-engine-versions --engine postgres --query "DBEngineVersions[].EngineVersion"
   EOT
   type        = string
-  default     = "16.9"
+  default     = "16"
 }
 
 variable "db_name" {
@@ -59,8 +59,3 @@ variable "db_password_version" {
   default     = 1
 }
 
-variable "deletion_protection" {
-  description = "Keep false for the POC so `terraform destroy` works. true in production."
-  type        = bool
-  default     = false
-}

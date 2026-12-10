@@ -1,6 +1,5 @@
 # Global stack: things that span both regions, applied BEFORE the regional stacks.
 #   - ECR repository (+ replication to the secondary region)
-#   - Aurora global cluster "container" (the regional clusters join it)
 #   - DB credentials secret (+ replica in the secondary region)
 #   - Route 53 hosted zone for your domain
 terraform {

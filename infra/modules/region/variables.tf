@@ -3,7 +3,7 @@ variable "project" {
 }
 
 variable "is_primary" {
-  description = "true for the region that initially holds the Aurora writer."
+  description = "true for the region that hosts the database (only one region has one)."
   type        = bool
 }
 
@@ -15,7 +15,7 @@ variable "vpc_cidr" {
 }
 
 variable "peer_vpc_cidr" {
-  description = "CIDR of the other region's VPC, allowed to reach this region's database."
+  description = "CIDR of the other region's VPC. The standby region's pods reach the database over peering."
   type        = string
 }
 
@@ -63,11 +63,7 @@ variable "app_namespace" {
 
 # --- database ------------------------------------------------------------------
 
-variable "global_cluster_id" {
-  type = string
-}
-
-variable "aurora_engine_version" {
+variable "postgres_engine_version" {
   type = string
 }
 
@@ -88,15 +84,23 @@ variable "db_password_version" {
 }
 
 variable "db_instance_class" {
-  description = "Aurora global databases need memory-optimized (db.r*) classes."
-  type        = string
-  default     = "db.r6g.large"
+  type    = string
+  default = "db.t4g.micro" # ~$0.016/h; plenty for a POC
 }
 
-variable "db_instance_count" {
-  description = "Instances in this region's cluster. 1 is enough for the POC; 2+ (multi-AZ) for production."
-  type        = number
-  default     = 1
+variable "db_allocated_storage_gb" {
+  type    = number
+  default = 20
+}
+
+variable "db_multi_az" {
+  description = <<-EOT
+    true = a synchronous standby in a second AZ of the same region with automatic
+    failover (protects against an AZ outage, roughly doubles the DB cost).
+    This is NOT cross-region failover.
+  EOT
+  type        = bool
+  default     = false
 }
 
 variable "deletion_protection" {
