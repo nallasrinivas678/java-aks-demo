@@ -4,8 +4,10 @@
 > Azure (ACR + AKS) to AWS (ECR + EKS), adds a PostgreSQL database, and makes the whole
 > stack survive the loss of an AWS region.
 >
-> Status: **plan only**. Nothing below is implemented yet. Each phase is meant to be
-> built, deployed, explained out loud, and torn down before moving on.
+> Status: **implemented** (phases 1–7), validated offline: tests pass against real
+> Postgres, every Terraform stack passes `terraform validate` + tflint, the Helm chart
+> lints/renders, workflows pass actionlint. Not yet applied to a real AWS account:
+> follow [SETUP.md](SETUP.md). Decisions are recorded in §6.
 
 ---
 
@@ -87,10 +89,20 @@ primary. Checklist:
   enable versioning + cross-region replication (or keep state in a third region).
 - **CI/CD** → the deploy workflow must be able to target region 2 alone.
 - **DNS** → Route 53 is a global service with a 100% SLA data plane — good place for the switch.
+- **Network path to the writer** → Aurora endpoints (including the global writer
+  endpoint) resolve to *private* IPs in the writer's VPC. The standby region's pods
+  must reach them (for readiness today; for every query after a switchover the other
+  way), so the two VPCs are peered (`infra/live/peering`), with non-overlapping CIDRs.
 
 ---
 
-## 2. Proposed repository layout
+## 2. Repository layout
+
+> As built, two things differ from the first draft: cluster add-ons are installed by
+> the deploy pipeline (`deploy/platform/install.sh`) rather than a Terraform `platform`
+> module (keeps Kubernetes API access out of Terraform, so `plan` needs no cluster
+> credentials), and there are `peering` and `dns` stacks instead of a `dns` module.
+> The README has the final layout.
 
 ```
 .github/workflows/
@@ -370,15 +382,12 @@ if left on. So:
 
 ---
 
-## 6. Decisions to confirm before implementation
+## 6. Decisions (made 2026-12-10)
 
-1. **DB option**: Aurora Global (recommended, interview-standard, ~$0.5/h for the DB alone)
-   or RDS + cross-region read replica (cheap, manual promotion)?
-2. **Regions**: us-east-1 (primary) + us-west-2 (secondary)?
-3. **Domain**: do you own one for Route 53 failover? If not: Global Accelerator, or buy a
-   cheap domain (~$15/yr) in Route 53?
-4. **Deploy model to start with**: GitHub Actions + Helm (recommended first), Argo CD later?
-5. **Azure workflow**: delete it, or keep it disabled as a reference?
-6. **Terraform style**: community modules (`terraform-aws-modules/*`, faster, industry-common)
-   or hand-written resources (more learning, more code)? A mix is fine: hand-write
-   `database`/`dns`/`ecr`, use community `vpc`/`eks`.
+1. **DB**: Aurora PostgreSQL Global Database.
+2. **Regions**: us-east-1 (primary), us-west-2 (secondary).
+3. **Domain**: own domain, Route 53 failover routing.
+4. **Deploy model**: GitHub Actions + Helm (Argo CD is a stretch goal).
+5. **Azure workflow**: deleted (with the raw `k8s/` manifests, replaced by the Helm chart).
+6. **Terraform style**: community `vpc`/`eks`/`eks-pod-identity` modules; database, ECR,
+   DNS, peering, certificates and IAM hand-written.
