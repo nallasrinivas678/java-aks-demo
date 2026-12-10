@@ -1,0 +1,142 @@
+# Disaster-recovery drill. Run it manually from the Actions tab.
+#
+#   status           - who is the Aurora writer, Route 53 health, which region answers
+#   switchover       - PLANNED: move the Aurora writer to target_region with zero data
+#                      loss (Aurora waits for the secondary to catch up first)
+#   failover         - UNPLANNED: promote target_region's cluster even if the old
+#                      writer is unreachable (--allow-data-loss: RPO = replication lag)
+#   simulate-outage  - scale the app in the OTHER region to 0, so its Route 53
+#                      health check fails and traffic moves to target_region
+#   restore          - scale the app in the other region back up
+#
+# A full "region lost" drill: simulate-outage -> failover -> status
+# (the job prints how long it took for traffic to move = measured RTO).
+name: DR drill
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [status, switchover, failover, simulate-outage, restore]
+        default: status
+      target_region:
+        description: Region that should END UP serving traffic / holding the writer
+        type: choice
+        options: [us-west-2, us-east-1]
+        default: us-west-2
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: dr-drill
+  cancel-in-progress: false
+
+env:
+  GLOBAL_CLUSTER: java-aks-demo
+  NAMESPACE: java-aks-demo
+  TARGET: ${{ inputs.target_region }}
+  OTHER: ${{ inputs.target_region == 'us-west-2' && 'us-east-1' || 'us-west-2' }}
+
+jobs:
+  drill:
+    name: ${{ inputs.action }} -> ${{ inputs.target_region }}
+    runs-on: ubuntu-latest
+    environment: dr-drill
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DR_ROLE_ARN }}
+          aws-region: ${{ inputs.target_region }}
+
+      - name: Helpers
+        run: |
+          cat > "$RUNNER_TEMP/lib.sh" <<'SH'
+          account=$(aws sts get-caller-identity --query Account --output text)
+          host=$(aws ssm get-parameter --region "$TARGET" --name "/java-aks-demo/$TARGET/app_hostname" --query Parameter.Value --output text)
+          cluster_arn() { echo "arn:aws:rds:$1:${account}:cluster:java-aks-demo-$1"; }
+          writer() {
+            aws rds describe-global-clusters --region "$TARGET" --global-cluster-identifier "$GLOBAL_CLUSTER" \
+              --query 'GlobalClusters[0].GlobalClusterMembers[?IsWriter].DBClusterArn' --output text
+          }
+          use_cluster() { aws eks update-kubeconfig --region "$1" --name "java-aks-demo-$1" >/dev/null; }
+          served_by() { curl -s -D - -o /dev/null --max-time 5 "https://$host/api/hello" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-served-by-region"{print $2}'; }
+          SH
+
+      - name: Status
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          aws rds describe-global-clusters --region "$TARGET" --global-cluster-identifier "$GLOBAL_CLUSTER" \
+            --query 'GlobalClusters[0].{Status:Status,Endpoint:Endpoint,Members:GlobalClusterMembers[].{Cluster:DBClusterArn,Writer:IsWriter,Sync:SynchronizationStatus}}' \
+            --output table
+          # shellcheck disable=SC2016 # backticks are JMESPath literals, not shell
+          for id in $(aws route53 list-health-checks --query 'HealthChecks[].Id' --output text); do
+            echo "Health check $id: $(aws route53 get-health-check-status --health-check-id "$id" \
+              --query 'length(HealthCheckObservations[?starts_with(StatusReport.Status, `Success`)])' --output text) checkers report healthy"
+          done
+          echo "https://$host is currently served by: $(served_by)"
+
+      - name: Switchover (planned, no data loss)
+        if: inputs.action == 'switchover'
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          aws rds switchover-global-cluster --region "$TARGET" \
+            --global-cluster-identifier "$GLOBAL_CLUSTER" \
+            --target-db-cluster-identifier "$(cluster_arn "$TARGET")"
+          echo "Waiting for $TARGET to become the writer..."
+          start=$(date +%s)
+          until [ "$(writer)" = "$(cluster_arn "$TARGET")" ]; do sleep 15; done
+          echo "Writer is now $TARGET after $(( $(date +%s) - start ))s"
+
+      - name: Failover (unplanned, may lose the last ~second of writes)
+        if: inputs.action == 'failover'
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          aws rds failover-global-cluster --region "$TARGET" \
+            --global-cluster-identifier "$GLOBAL_CLUSTER" \
+            --target-db-cluster-identifier "$(cluster_arn "$TARGET")" \
+            --allow-data-loss
+          start=$(date +%s)
+          until [ "$(writer)" = "$(cluster_arn "$TARGET")" ]; do sleep 15; done
+          echo "Writer is now $TARGET after $(( $(date +%s) - start ))s"
+
+      # Make the target region ready for full traffic right away instead of
+      # waiting for CPU-based autoscaling. (The next CD deploy resets this.)
+      - name: Scale up target region
+        if: inputs.action != 'status' && inputs.action != 'restore'
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          use_cluster "$TARGET"
+          kubectl -n "$NAMESPACE" patch hpa java-aks-demo -p '{"spec":{"minReplicas":2}}'
+
+      - name: Simulate outage in the other region
+        if: inputs.action == 'simulate-outage'
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          use_cluster "$OTHER"
+          # With 0 replicas the HPA stops acting, the ALB has no healthy targets,
+          # and the Route 53 health check for $OTHER starts failing.
+          kubectl -n "$NAMESPACE" scale deployment java-aks-demo --replicas=0
+          start=$(date +%s)
+          echo "Outage started. Waiting for https://$host to be served by $TARGET..."
+          for _ in $(seq 1 60); do
+            region=$(served_by || true)
+            echo "$(date -u +%T) served by: ${region:-<no answer>}"
+            if [ "$region" = "$TARGET" ]; then
+              echo "Traffic moved to $TARGET after $(( $(date +%s) - start ))s (measured RTO for the traffic layer)"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::warning::Traffic has not moved yet. If $TARGET's readiness depends on a DB writer in $OTHER, run the failover action."
+
+      - name: Restore the other region
+        if: inputs.action == 'restore'
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          use_cluster "$OTHER"
+          kubectl -n "$NAMESPACE" scale deployment java-aks-demo --replicas=2
+          kubectl -n "$NAMESPACE" rollout status deployment java-aks-demo --timeout=5m

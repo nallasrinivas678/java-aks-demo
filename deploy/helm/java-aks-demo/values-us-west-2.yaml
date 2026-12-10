@@ -1,0 +1,10 @@
+# Secondary region (warm standby): running and healthy, but small.
+# On failover, the HPA scales it up as traffic arrives (and so does the
+# DR workflow, so capacity doesn't wait for the CPU metric).
+region: us-west-2
+replicaCount: 1
+autoscaling:
+  minReplicas: 1
+  maxReplicas: 6
+podDisruptionBudget:
+  minAvailable: 0

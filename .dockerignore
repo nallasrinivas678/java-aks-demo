@@ -2,3 +2,10 @@ target
 .git
 .mvn
 *.md
+
+# Not needed to build the image
+infra
+deploy
+docs
+.github
+docker-compose.yml

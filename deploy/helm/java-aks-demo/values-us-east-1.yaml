@@ -1,0 +1,6 @@
+# Primary region: takes all traffic in normal operation.
+region: us-east-1
+replicaCount: 2
+autoscaling:
+  minReplicas: 2
+  maxReplicas: 6

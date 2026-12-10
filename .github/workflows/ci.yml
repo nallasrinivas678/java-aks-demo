@@ -1,0 +1,113 @@
+# CI: proves a change is safe to merge. Runs on every pull request, and is
+# also called by cd.yml (workflow_call) so main is re-checked before deploying.
+# Nothing here touches AWS.
+name: CI
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new push to the same PR cancels the now-outdated run.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HELM_VERSION: v3.19.0
+
+jobs:
+  build-test:
+    name: Build & test (unit + Postgres integration)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: temurin
+          cache: maven
+
+      # Testcontainers starts a real PostgreSQL in Docker (preinstalled on the runner).
+      - name: mvn verify
+        run: mvn -B verify
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: target/surefire-reports/
+          retention-days: 7
+
+  container:
+    name: Docker build & image scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Lint Dockerfile
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: error
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Build only (no push on PRs). Layers are cached in the GitHub Actions cache.
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: java-aks-demo:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Fails the build on HIGH/CRITICAL vulnerabilities that have a fix available
+      # (OS packages in the base image and the jars inside app.jar).
+      - name: Scan image (Trivy)
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          image-ref: java-aks-demo:ci
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+
+  helm:
+    name: Helm lint & schema check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Install kubeconform
+        run: |
+          curl -sSfL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz \
+            | tar xz -C /usr/local/bin kubeconform
+
+      # Render the chart exactly as each region would get it, then validate the
+      # manifests against Kubernetes schemas (and External Secrets CRD schemas).
+      - name: Lint and validate each region
+        run: |
+          for region in us-east-1 us-west-2; do
+            echo "::group::$region"
+            args=(-f deploy/helm/java-aks-demo/values.yaml
+                  -f "deploy/helm/java-aks-demo/values-$region.yaml"
+                  --set "image.repository=123456789012.dkr.ecr.$region.amazonaws.com/java-aks-demo"
+                  --set image.tag=ci
+                  --set db.host=db.example.internal
+                  --set "ingress.certificateArn=arn:aws:acm:$region:123456789012:certificate/ci")
+            helm lint deploy/helm/java-aks-demo "${args[@]}"
+            helm template java-aks-demo deploy/helm/java-aks-demo "${args[@]}" \
+              | kubeconform -strict -summary \
+                  -schema-location default \
+                  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+            echo "::endgroup::"
+          done

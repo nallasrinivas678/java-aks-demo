@@ -1,0 +1,103 @@
+# Reusable workflow: deploy one image tag to one region's EKS cluster.
+# Called by cd.yml once per region. Runs in the `production` GitHub
+# Environment, so required reviewers (if configured) approve each region.
+name: Deploy region
+
+on:
+  workflow_call:
+    inputs:
+      region:
+        required: true
+        type: string
+      image_tag:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  HELM_VERSION: v3.19.0
+  NAMESPACE: java-aks-demo
+
+jobs:
+  deploy:
+    name: helm upgrade (${{ inputs.region }})
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://${{ steps.infra.outputs.app_hostname }}
+    env:
+      REGION: ${{ inputs.region }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ inputs.region }}
+
+      # Terraform published these SSM parameters for us (infra/modules/region/ssm.tf).
+      - name: Read infrastructure outputs from SSM
+        id: infra
+        run: |
+          get() { aws ssm get-parameter --name "/java-aks-demo/${REGION}/$1" --query Parameter.Value --output text; }
+          {
+            echo "cluster_name=$(get cluster_name)"
+            echo "vpc_id=$(get vpc_id)"
+            echo "certificate_arn=$(get certificate_arn)"
+            echo "image_repository=$(get image_repository)"
+            echo "app_hostname=$(get app_hostname)"
+          } >> "$GITHUB_OUTPUT"
+
+      # Looked up live (not from Terraform) so it's always the current writer.
+      - name: Look up Aurora global writer endpoint
+        id: db
+        run: |
+          endpoint=$(aws rds describe-global-clusters --global-cluster-identifier java-aks-demo \
+            --query 'GlobalClusters[0].Endpoint' --output text)
+          echo "Writer endpoint: $endpoint"
+          echo "host=$endpoint" >> "$GITHUB_OUTPUT"
+
+      - name: Point kubectl at the cluster
+        run: aws eks update-kubeconfig --region "$REGION" --name "${{ steps.infra.outputs.cluster_name }}"
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Install/upgrade cluster add-ons
+        run: deploy/platform/install.sh "$REGION" "${{ steps.infra.outputs.cluster_name }}" "${{ steps.infra.outputs.vpc_id }}"
+
+      # --atomic: if the rollout doesn't become healthy within the timeout, Helm
+      # rolls back to the previous release automatically and the job fails.
+      - name: Deploy app
+        run: |
+          helm upgrade --install java-aks-demo deploy/helm/java-aks-demo \
+            --namespace "$NAMESPACE" --create-namespace \
+            -f deploy/helm/java-aks-demo/values.yaml \
+            -f "deploy/helm/java-aks-demo/values-${REGION}.yaml" \
+            --set image.repository="${{ steps.infra.outputs.image_repository }}" \
+            --set image.tag="${{ inputs.image_tag }}" \
+            --set db.host="${{ steps.db.outputs.host }}" \
+            --set ingress.certificateArn="${{ steps.infra.outputs.certificate_arn }}" \
+            --atomic --wait --timeout 10m
+
+      # Call this region's ALB directly, but with the real hostname so TLS is
+      # verified against the real certificate, and check which region answered.
+      - name: Smoke test
+        env:
+          APP_HOST: ${{ steps.infra.outputs.app_hostname }}
+        run: |
+          for i in $(seq 1 30); do
+            alb=$(kubectl -n "$NAMESPACE" get ingress java-aks-demo -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+            if [ -n "$alb" ] && headers=$(curl -sSf -D - -o /dev/null --connect-to "${APP_HOST}:443:${alb}:443" \
+                 "https://${APP_HOST}/api/items" 2>/dev/null); then
+              echo "$headers" | grep -i '^x-served-by-region'
+              echo "$headers" | grep -qi "^x-served-by-region: ${REGION}" && { echo "Smoke test passed"; exit 0; }
+            fi
+            echo "Waiting for ALB ($i/30)..."; sleep 10
+          done
+          echo "Smoke test failed"; exit 1

@@ -1,0 +1,180 @@
+# Infrastructure pipeline.
+#   PR:       fmt/validate/lint/security scan, then `terraform plan` per stack,
+#             posted as a PR comment (read-only role).
+#   main:     apply the stacks in dependency order, after approval in the
+#             `production-infra` Environment (admin role).
+#   nightly:  plan with -detailed-exitcode; fails if real infra drifted from code.
+name: Terraform
+
+on:
+  pull_request:
+    paths: ['infra/**', '.github/workflows/terraform.yml']
+  push:
+    branches: [main]
+    paths: ['infra/**', '.github/workflows/terraform.yml']
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Never run two applies (or an apply and a plan) on the same state at once.
+  group: terraform-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TF_VERSION: 1.13.4
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: 'false'
+  CHECKPOINT_DISABLE: '1'
+  TF_VAR_state_bucket: ${{ vars.TF_STATE_BUCKET }}
+  # Stacks in apply order. "dns" needs the ALBs, which exist only after the first
+  # app deploy: set the TF_STACKS variable to include it once that has happened.
+  STACKS: ${{ vars.TF_STACKS || '["global","us-east-1","us-west-2","peering"]' }}
+
+jobs:
+  static:
+    name: fmt / validate / lint / scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff infra
+
+      - name: terraform validate (every stack, no backend)
+        run: |
+          for d in infra/bootstrap infra/live/*/; do
+            echo "::group::$d"
+            terraform -chdir="$d" init -backend=false
+            terraform -chdir="$d" validate
+            echo "::endgroup::"
+          done
+
+      - uses: terraform-linters/setup-tflint@v4
+
+      - name: tflint
+        run: tflint --recursive --chdir infra
+
+      # Misconfiguration scan. Report-only for now: some findings are deliberate
+      # POC trade-offs (public EKS endpoint, single NAT, no final snapshot).
+      # Next step in a real team: fix or explicitly ignore each, then set exit-code 1.
+      - name: Trivy IaC scan
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          scan-type: config
+          scan-ref: infra
+          severity: CRITICAL,HIGH
+          exit-code: '0'
+
+  plan:
+    name: plan (${{ matrix.stack }})
+    needs: static
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        stack: ${{ fromJSON(vars.TF_STACKS || '["global","us-east-1","us-west-2","peering"]') }}
+    defaults:
+      run:
+        working-directory: infra/live/${{ matrix.stack }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - run: terraform init -backend-config="bucket=${TF_STATE_BUCKET}"
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+
+      # Exit codes with -detailed-exitcode: 0 = no changes, 1 = error, 2 = changes.
+      # -lock=false: plan is read-only, and the plan role can't take apply's lock away.
+      - name: terraform plan
+        id: plan
+        run: |
+          set +e
+          terraform plan -lock=false -no-color -detailed-exitcode -out=tfplan > plan.txt 2>&1
+          code=$?
+          cat plan.txt
+          echo "exitcode=$code" >> "$GITHUB_OUTPUT"
+          [ "$code" -eq 1 ] && exit 1 || exit 0
+
+      - name: Comment plan on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        env:
+          STACK: ${{ matrix.stack }}
+          EXITCODE: ${{ steps.plan.outputs.exitcode }}
+        with:
+          script: |
+            const fs = require('fs');
+            let plan = fs.readFileSync(`infra/live/${process.env.STACK}/plan.txt`, 'utf8');
+            if (plan.length > 60000) plan = plan.slice(-60000);
+            const summary = process.env.EXITCODE === '2' ? 'has changes' : 'no changes';
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: `### Terraform plan: \`${process.env.STACK}\` (${summary})\n<details><summary>Show plan</summary>\n\n\`\`\`\n${plan}\n\`\`\`\n</details>`
+            });
+
+      - name: Fail on drift (scheduled run)
+        if: github.event_name == 'schedule' && steps.plan.outputs.exitcode == '2'
+        run: |
+          echo "::error::Drift detected in stack ${{ matrix.stack }}: real infrastructure differs from the code."
+          exit 1
+
+  apply:
+    name: apply (all stacks, in order)
+    needs: static
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # Requires approval if the Environment has required reviewers. The OIDC
+    # token's subject becomes "environment:production-infra", the only
+    # subject the apply role trusts.
+    environment: production-infra
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: terraform apply
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+        run: |
+          for stack in $(echo "$STACKS" | jq -r '.[]'); do
+            echo "::group::apply $stack"
+            terraform -chdir="infra/live/$stack" init -backend-config="bucket=${TF_STATE_BUCKET}"
+            terraform -chdir="infra/live/$stack" apply -auto-approve
+            echo "::endgroup::"
+          done

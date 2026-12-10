@@ -1,0 +1,114 @@
+# CD: every merge to main is tested again, built once, pushed to ECR, then
+# rolled out region by region: us-east-1 first, us-west-2 only if
+# us-east-1 succeeded (a bad release never reaches both regions at once).
+name: CD
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'infra/**'
+      - 'docs/**'
+      - '**/*.md'
+      - '.github/workflows/terraform.yml'
+      - '.github/workflows/dr-drill.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # One production deploy at a time, and never cancel one halfway.
+  group: cd-production
+  cancel-in-progress: false
+
+env:
+  PRIMARY_REGION: us-east-1
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  build-push:
+    name: Build, scan & push image
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # lets the job request a GitHub OIDC token for AWS
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - id: meta
+        run: echo "tag=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.PRIMARY_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Skip if this commit was already pushed (tags are immutable)
+        id: exists
+        run: |
+          if aws ecr describe-images --repository-name java-aks-demo \
+               --image-ids imageTag="${{ steps.meta.outputs.tag }}" >/dev/null 2>&1; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-buildx-action@v3
+        if: steps.exists.outputs.found == 'false'
+
+      - name: Build image
+        if: steps.exists.outputs.found == 'false'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ${{ steps.ecr.outputs.registry }}/java-aks-demo:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Scan the exact image we are about to ship, before it leaves the runner.
+      - name: Scan image (Trivy)
+        if: steps.exists.outputs.found == 'false'
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          image-ref: ${{ steps.ecr.outputs.registry }}/java-aks-demo:${{ steps.meta.outputs.tag }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+
+      # ECR replication copies it to us-west-2 automatically.
+      - name: Push image
+        if: steps.exists.outputs.found == 'false'
+        run: docker push "${{ steps.ecr.outputs.registry }}/java-aks-demo:${{ steps.meta.outputs.tag }}"
+
+  deploy-us-east-1:
+    name: Deploy us-east-1 (primary)
+    needs: build-push
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy-region.yml
+    with:
+      region: us-east-1
+      image_tag: ${{ needs.build-push.outputs.image_tag }}
+
+  deploy-us-west-2:
+    name: Deploy us-west-2 (standby)
+    needs: [build-push, deploy-us-east-1]
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy-region.yml
+    with:
+      region: us-west-2
+      image_tag: ${{ needs.build-push.outputs.image_tag }}
