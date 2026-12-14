@@ -10,6 +10,8 @@ RUN mvn -q -B package -DskipTests
 # ---- Stage 2: minimal runtime image ----
 FROM eclipse-temurin:17-jre-alpine
 WORKDIR /app
+# Pull in Alpine security fixes published since the base image was built (busybox, openssl, sqlite).
+RUN apk upgrade --no-cache
 RUN addgroup -S spring && adduser -S spring -G spring
 USER spring:spring
 COPY --from=build /build/target/*.jar app.jar
