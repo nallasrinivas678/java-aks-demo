@@ -70,7 +70,7 @@ jobs:
       # Fails the build on HIGH/CRITICAL vulnerabilities that have a fix available
       # (OS packages in the base image and the jars inside app.jar).
       - name: Scan image (Trivy)
-        uses: aquasecurity/trivy-action@0.33.1
+        uses: aquasecurity/trivy-action@v0.33.1
         with:
           image-ref: java-aks-demo:ci
           severity: CRITICAL,HIGH
