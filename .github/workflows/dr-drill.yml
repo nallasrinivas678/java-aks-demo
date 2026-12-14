@@ -1,0 +1,107 @@
+# Regional-outage drill. Run it manually from the Actions tab.
+#
+# The database exists only in us-east-1 (no replica, no DB failover), so this
+# drill exercises the TRAFFIC layer: Route 53 health checks, failover records
+# and the standby region's capacity. Because us-west-2's pods reach the
+# database over VPC peering, the standby serves real data while us-east-1 is
+# healthy, which makes this a faithful test of "the app tier of one region is lost".
+#
+#   status           - DB status, Route 53 health, which region answers
+#   simulate-outage  - scale the app in us-east-1 to 0: its health check fails
+#                      and traffic moves to us-west-2 (prints the measured time)
+#   restore          - scale the app in us-east-1 back up
+name: DR drill
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [status, simulate-outage, restore]
+        default: status
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: dr-drill
+  cancel-in-progress: false
+
+env:
+  PRIMARY: us-east-1
+  STANDBY: us-west-2
+  NAMESPACE: java-aks-demo
+
+jobs:
+  drill:
+    name: ${{ inputs.action }}
+    runs-on: ubuntu-latest
+    environment: dr-drill
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DR_ROLE_ARN }}
+          aws-region: ${{ env.PRIMARY }}
+
+      - name: Helpers
+        run: |
+          cat > "$RUNNER_TEMP/lib.sh" <<'SH'
+          host=$(aws ssm get-parameter --region "$PRIMARY" --name "/java-aks-demo/$PRIMARY/app_hostname" --query Parameter.Value --output text)
+          use_cluster() { aws eks update-kubeconfig --region "$1" --name "java-aks-demo-$1" >/dev/null; }
+          served_by() { curl -s -D - -o /dev/null --max-time 5 "https://$host/api/hello" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-served-by-region"{print $2}'; }
+          SH
+
+      - name: Status
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          aws rds describe-db-instances --region "$PRIMARY" --db-instance-identifier "java-aks-demo-$PRIMARY" \
+            --query 'DBInstances[0].{Status:DBInstanceStatus,Class:DBInstanceClass,MultiAZ:MultiAZ,Endpoint:Endpoint.Address}' --output table
+          for id in $(aws route53 list-health-checks --query 'HealthChecks[].Id' --output text); do
+            # shellcheck disable=SC2016 # backticks are JMESPath literals, not shell
+            echo "Health check $id: $(aws route53 get-health-check-status --health-check-id "$id" \
+              --query 'length(HealthCheckObservations[?starts_with(StatusReport.Status, `Success`)])' --output text) checkers report healthy"
+          done
+          echo "https://$host is currently served by: $(served_by)"
+
+      # Make sure the standby can absorb all traffic right away instead of
+      # waiting for CPU-based autoscaling. (The next CD deploy resets this.)
+      - name: Scale up standby region
+        if: inputs.action == 'simulate-outage'
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          use_cluster "$STANDBY"
+          kubectl -n "$NAMESPACE" patch hpa java-aks-demo -p '{"spec":{"minReplicas":2}}'
+
+      - name: Simulate outage in the primary region
+        if: inputs.action == 'simulate-outage'
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          use_cluster "$PRIMARY"
+          # With 0 replicas the ALB has no healthy targets and the Route 53
+          # health check for us-east-1 starts failing.
+          kubectl -n "$NAMESPACE" scale deployment java-aks-demo --replicas=0
+          start=$(date +%s)
+          echo "Outage started. Waiting for https://$host to be served by $STANDBY..."
+          for _ in $(seq 1 60); do
+            region=$(served_by || true)
+            echo "$(date -u +%T) served by: ${region:-<no answer>}"
+            if [ "$region" = "$STANDBY" ]; then
+              echo "Traffic moved to $STANDBY after $(( $(date +%s) - start ))s (measured RTO for the traffic layer)"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::warning::Traffic has not moved after 10 minutes. Check the Route 53 health checks."
+          exit 1
+
+      - name: Restore the primary region
+        if: inputs.action == 'restore'
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          use_cluster "$STANDBY"
+          kubectl -n "$NAMESPACE" patch hpa java-aks-demo -p '{"spec":{"minReplicas":1}}'
+          use_cluster "$PRIMARY"
+          kubectl -n "$NAMESPACE" scale deployment java-aks-demo --replicas=2
+          kubectl -n "$NAMESPACE" rollout status deployment java-aks-demo --timeout=5m

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: java-aks-demo
+description: Spring Boot items API, deployed to EKS in two regions
+type: application
+version: 0.1.0
+appVersion: "0.0.1"

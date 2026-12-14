@@ -1,0 +1,51 @@
+# Defaults shared by every region. Region files (values-<region>.yaml) and
+# --set flags from the deploy workflow override these.
+
+# Set by the deploy workflow from SSM (/java-aks-demo/<region>/image_repository)
+# and the commit SHA. Never "latest": tags are immutable in ECR.
+image:
+  repository: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Region name, shown in the X-Served-By-Region header and /api/hello.
+region: ""
+
+replicaCount: 2
+
+db:
+  # RDS endpoint (us-east-1 only), read from SSM by the deploy workflow.
+  host: ""
+  port: 5432
+  name: items
+  # Secrets Manager secret holding {"username": ..., "password": ...}.
+  # External Secrets Operator syncs it into a Kubernetes Secret.
+  secretName: java-aks-demo/db-credentials
+  refreshInterval: 1h
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    memory: 768Mi # no CPU limit: avoids CPU throttling (a common JVM latency source)
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  minAvailable: 1
+
+ingress:
+  enabled: true
+  # Fixed ALB name so Terraform (infra/live/dns) can find it for Route 53.
+  loadBalancerName: java-aks-demo
+  # ACM certificate for this region, from SSM (/java-aks-demo/<region>/certificate_arn).
+  certificateArn: ""
+  sslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+
+serviceAccount:
+  name: java-aks-demo
